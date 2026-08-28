@@ -1,0 +1,7 @@
+# menu-file backups written by install.sh / uninstall.sh
+*.bak.*
+
+# editor / OS noise
+*.swp
+*~
+.DS_Store

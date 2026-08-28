@@ -1,0 +1,328 @@
+#!/bin/bash
+#
+# omarchy-bootpick — reboot into the firmware setup, the bootloader menu, or a
+# drive picked from a list. Every action is one-shot (next boot only). See
+# `omarchy-bootpick --help`. `firmware`/`menu` need no privileges; `device`/
+# `cancel` run `sudo efibootmgr` inside an Omarchy floating terminal.
+
+set -uo pipefail
+
+ESP_GUID="c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+LOGIND=(busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager)
+
+die()  { echo "omarchy-bootpick: $*" >&2; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+note() {
+  if have omarchy-notification-send; then omarchy-notification-send "$@"; else echo "$*"; fi
+}
+
+need_efi() {
+  [[ -d /sys/firmware/efi ]] || die "this machine is not booted in UEFI mode"
+  have efibootmgr             || die "efibootmgr is not installed"
+}
+
+graceful_reboot() {
+  # omarchy-system-reboot schedules the reboot in the user manager and then
+  # closes windows cleanly; fall back to a plain reboot elsewhere.
+  have omarchy-system-reboot && exec omarchy-system-reboot
+  exec systemctl reboot
+}
+
+# --- one-shot flags -------------------------------------------------------
+# These go through logind, whose polkit policy grants the active session
+# `set-reboot-to-firmware-setup` / `set-reboot-to-boot-loader-menu` with no
+# authentication. No sudo, no efivar writes from us.
+
+arm_firmware() {
+  "${LOGIND[@]}" SetRebootToFirmwareSetup b true >/dev/null 2>&1
+}
+
+# Default 10s: the menu shows and still boots if untouched. 0 asks for "wait
+# for a keypress" — honored by bootloaders that read it that way; some treat 0
+# as "no menu", which is why the default is non-zero.
+BOOTMENU_SECS=${BOOTPICK_MENU_TIMEOUT:-10}
+
+arm_bootmenu() {
+  # SetRebootToBootLoaderMenu takes a timeout in microseconds
+  "${LOGIND[@]}" SetRebootToBootLoaderMenu t "$(( BOOTMENU_SECS * 1000000 ))" >/dev/null 2>&1
+}
+
+# --- efibootmgr / lsblk plumbing ----------------------------------------
+
+_present_partuuids() {
+  lsblk -rno PARTUUID 2>/dev/null | sed '/^$/d' | tr '[:upper:]' '[:lower:]'
+}
+
+_boot_current() {
+  efibootmgr 2>/dev/null | sed -nE 's/^BootCurrent: *([0-9A-Fa-f]+).*/\1/p'
+}
+
+# emit one line per real boot entry:  NUM \t ACTIVE(0|1) \t LABEL \t DEVPATH
+_entries() {
+  efibootmgr 2>/dev/null | while IFS= read -r line; do
+    [[ $line =~ ^Boot([0-9A-Fa-f]{4})(\*?)\ +(.*)$ ]] || continue
+    local num=${BASH_REMATCH[1]} star=${BASH_REMATCH[2]} rest=${BASH_REMATCH[3]}
+    local label=$rest dev=""
+    if [[ $rest == *$'\t'* ]]; then label=${rest%%$'\t'*}; dev=${rest#*$'\t'}; fi
+    printf '%s\t%s\t%s\t%s\n' "$num" "$([[ $star ]] && echo 1 || echo 0)" "$label" "$dev"
+  done
+}
+
+# attached | detached | unknown  — for one entry's device-path string
+_presence() {
+  local dev=$1
+  if [[ $dev =~ HD\([0-9]+,GPT,([0-9A-Fa-f-]+), ]]; then
+    local u=${BASH_REMATCH[1],,}
+    _present_partuuids | grep -qxF "$u" && echo attached || echo detached
+  elif [[ $dev =~ HD\([0-9]+,MBR,0x0*([0-9A-Fa-f]+), ]]; then
+    local sig=${BASH_REMATCH[1],,}
+    lsblk -rno PTUUID 2>/dev/null | sed -E 's/^0x0*//' | tr '[:upper:]' '[:lower:]' \
+      | grep -qxF "$sig" && echo attached || echo detached
+  else
+    echo unknown
+  fi
+}
+
+_glyph() {
+  case "${1,,}" in
+    *windows*)                      printf '\U000f0372' ;;  # nf-md-microsoft_windows
+    *limine*|*grub*|*linux*|*arch*) printf '\U000f08c7' ;;  # nf-md-arch
+    *network*|*pxe*|*ip4*|*ip6*)    printf '\U000f06f3' ;;  # nf-md-lan
+    *)                              printf '\U000f02ca' ;;  # nf-md-harddisk
+  esac
+}
+
+# A human name for a partition device node, best effort.
+_drive_name() {
+  local dev=$1 base nm
+  base=$(basename "$dev")
+  nm=$(lsblk -rndo PARTLABEL "$dev" 2>/dev/null); nm=${nm//\\x20/ }
+  [[ -z $nm ]] && { nm=$(lsblk -rndo LABEL "$dev" 2>/dev/null); nm=${nm//\\x20/ }; }
+  [[ -z $nm ]] && { nm=$(lsblk -rndo MODEL "/dev/${base%%[0-9]*}" 2>/dev/null); nm=${nm//\\x20/ }; }
+  [[ -z $nm ]] && nm=$dev
+  printf '%s' "$nm"
+}
+
+# The label of a boot entry by its 4-hex number.
+_entry_label() {
+  local want=$1 num act label dev
+  while IFS=$'\t' read -r num act label dev; do
+    [[ $num == "$want" ]] && { printf '%s' "$label"; return 0; }
+  done < <(_entries)
+  return 1
+}
+
+# emit:  DEVNODE \t DISPLAYNAME  — attached removable partitions that look
+# bootable and are not already represented by a GPT boot entry
+_removable_unregistered() {
+  local registered
+  registered=$(_entries | while IFS=$'\t' read -r n a l d; do
+    [[ $d =~ HD\([0-9]+,GPT,([0-9A-Fa-f-]+), ]] && echo "${BASH_REMATCH[1],,}"
+  done)
+
+  local name dev
+  while read -r name _; do
+    dev="/dev/$name"
+    [[ "$(lsblk -rndo TYPE "$dev" 2>/dev/null)" == part ]] || continue
+    local rm hp
+    rm=$(lsblk -rndo RM "$dev" 2>/dev/null)
+    hp=$(lsblk -rndo HOTPLUG "$dev" 2>/dev/null)
+    [[ $rm == 1 || $hp == 1 ]] || continue
+    local fstype ptype
+    fstype=$(lsblk -rndo FSTYPE "$dev" 2>/dev/null)
+    ptype=$(lsblk -rndo PARTTYPE "$dev" 2>/dev/null)
+    [[ $fstype == vfat || ${ptype,,} == "$ESP_GUID" ]] || continue
+    local puuid
+    puuid=$(lsblk -rndo PARTUUID "$dev" 2>/dev/null | tr '[:upper:]' '[:lower:]')
+    [[ -n $puuid ]] && grep -qxF "$puuid" <<<"$registered" && continue
+    printf '%s\t%s\n' "$dev" "$(_drive_name "$dev")"
+  done < <(lsblk -rno NAME 2>/dev/null)
+}
+
+# glyph \t label \t subtext  — one line per selectable target
+_build_options() {
+  local bc num act label dev pres sub
+  bc=$(_boot_current)
+  while IFS=$'\t' read -r num act label dev; do
+    [[ $act == 1 ]] || continue
+    pres=$(_presence "$dev")
+    case $pres in
+      attached) sub="Boot$num · ready" ;;
+      detached) sub="Boot$num · not connected" ;;
+      *)        sub="Boot$num" ;;
+    esac
+    [[ $num == "$bc" ]] && sub+=" · current"
+    printf '%s\t%s\t%s\n' "$(_glyph "$label")" "$label" "$sub"
+  done < <(_entries)
+
+  while IFS=$'\t' read -r dev label; do
+    [[ -n $dev ]] || continue
+    printf '%s\t%s\t%s\n' "$(_glyph "$label usb")" "$label" "$dev · no boot entry"
+  done < <(_removable_unregistered)
+}
+
+# --- subcommands --------------------------------------------------------
+
+cmd_firmware() {
+  arm_firmware || die "could not set the firmware-setup flag (need an active session)"
+  note "Rebooting into firmware setup"
+  graceful_reboot
+}
+
+cmd_menu() {
+  arm_bootmenu || exec systemctl reboot --boot-loader-menu="$BOOTMENU_SECS"
+  note "Rebooting into the bootloader menu"
+  graceful_reboot
+}
+
+cmd_device() {
+  need_efi
+  have omarchy-menu-select || die "omarchy-menu-select not found — is the Omarchy shell running?"
+
+  local opts
+  opts=$(_build_options)
+  [[ -n $opts ]] || die "no boot targets found"
+
+  local choice
+  choice=$(printf '%s\n' "$opts" | omarchy-menu-select "Reboot into" -- --width 560 --maxheight 560) || exit 0
+  [[ -n $choice ]] || exit 0
+
+  # omarchy-menu-select returns "<label><TAB><subtext>". We only trust the
+  # subtext, which we built ourselves: "Boot<NNNN> ..." or "/dev/<node> ...".
+  # Hand cmd_apply two shell-safe tokens; it re-derives every display string.
+  local sub=${choice#*$'\t'} kind id
+  if [[ $sub =~ ^Boot([0-9A-Fa-f]{4}) ]]; then
+    kind=entry id=${BASH_REMATCH[1]}
+  elif [[ $sub =~ ^(/dev/[A-Za-z0-9_/-]+) ]]; then
+    kind=usb id=${BASH_REMATCH[1]}
+  else
+    die "could not parse the selection ($choice)"
+  fi
+
+  if have omarchy-launch-floating-terminal-with-presentation; then
+    exec omarchy-launch-floating-terminal-with-presentation "omarchy-bootpick apply $kind $id"
+  fi
+  cmd_apply "$kind" "$id"
+}
+
+cmd_apply() {
+  local kind=${1:-} id=${2:-}
+  need_efi
+  have gum || die "gum is not installed"
+
+  case $kind in
+    entry)
+      [[ $id =~ ^[0-9A-Fa-f]{4}$ ]] || die "apply: bad boot number '$id'"
+      local label
+      label=$(_entry_label "$id") || die "no boot entry Boot$id"
+      echo "Target:  $label   (Boot$id)"
+      echo
+      gum confirm "Boot into this on the next restart?" || { echo "Cancelled."; exit 0; }
+      sudo efibootmgr --bootnext "$id" >/dev/null || die "could not set BootNext"
+      echo "✓ Armed — the next restart boots: $label"
+      ;;
+    usb)
+      [[ $id =~ ^/dev/[A-Za-z0-9_/-]+$ && -b $id ]] || die "apply: not a block device: '$id'"
+      local label
+      label=$(_drive_name "$id")
+      echo "Target:  $label   ($id)"
+      echo "This drive has no UEFI boot entry of its own."
+      echo
+      local rd
+      rd=$(efibootmgr 2>/dev/null | sed -nE 's/^Boot([0-9A-Fa-f]{4})\*? +UEFI:? ?Removable Device.*/\1/p' | head -1)
+      if [[ -n $rd ]]; then
+        gum confirm "Try it via the firmware's generic \"Removable Device\" entry?" || { echo "Cancelled."; exit 0; }
+        sudo efibootmgr --bootnext "$rd" >/dev/null || die "could not set BootNext"
+        echo "✓ Armed BootNext → Removable Device (Boot$rd)."
+        echo
+        echo "  Heads up: some firmware (yours reports American Megatrends) ignores"
+        echo "  a generic removable target. If the next boot lands in your normal OS,"
+        echo "  run \"Reboot to Firmware Setup\" and pick the drive from the firmware's"
+        echo "  own boot menu."
+      else
+        gum confirm "No removable entry exists. Reboot into firmware setup instead?" || { echo "Cancelled."; exit 0; }
+        arm_firmware || die "could not set the firmware-setup flag"
+        echo "✓ The next restart opens firmware setup — choose the drive there."
+      fi
+      ;;
+    *)
+      die "apply: unknown target kind '$kind'"
+      ;;
+  esac
+
+  echo
+  if gum confirm "Restart now?"; then
+    graceful_reboot
+  else
+    echo "OK — restart when you're ready.  Undo any time with:  omarchy-bootpick cancel"
+  fi
+}
+
+cmd_cancel() {
+  need_efi
+  local nxt
+  nxt=$(efibootmgr 2>/dev/null | sed -nE 's/^BootNext: *([0-9A-Fa-f]+).*/\1/p')
+  if [[ -z $nxt ]]; then
+    echo "No pending boot override."
+    exit 0
+  fi
+  local label
+  label=$(_entry_label "$nxt" 2>/dev/null) || label=""
+  if have gum; then
+    gum confirm "Clear the pending override (BootNext ${nxt}${label:+ — $label})?" || exit 0
+  fi
+  sudo efibootmgr --delete-bootnext >/dev/null || die "could not clear BootNext"
+  echo "✓ Cleared — the next restart uses your normal boot order."
+}
+
+cmd_list() {
+  need_efi
+  local bc num act label dev
+  bc=$(_boot_current)
+  printf '%-6s %-3s %-36s %s\n' NUM CUR LABEL STATUS
+  while IFS=$'\t' read -r num act label dev; do
+    local cur=""; [[ $num == "$bc" ]] && cur="→"
+    local status; status=$([[ $act == 1 ]] && _presence "$dev" || echo inactive)
+    printf '%-6s %-3s %-36.36s %s\n' "$num" "$cur" "$label" "$status"
+  done < <(_entries)
+  while IFS=$'\t' read -r dev label; do
+    [[ -n $dev ]] && printf '%-6s %-3s %-36.36s %s\n' "--" "" "$label" "attached · $dev · no entry"
+  done < <(_removable_unregistered)
+}
+
+usage() {
+  cat <<'EOF'
+omarchy-bootpick — reboot into firmware setup, the bootloader menu, or a drive.
+
+  omarchy-bootpick firmware    Reboot into the UEFI firmware setup screen.
+  omarchy-bootpick menu        Reboot into the bootloader (Limine) menu.
+  omarchy-bootpick device      Pick a boot target from a menu, then reboot.
+  omarchy-bootpick cancel      Clear a pending one-shot boot override.
+  omarchy-bootpick pending     Exit 0 if a boot override is currently armed.
+  omarchy-bootpick list        Print the boot-target table (no changes).
+
+Every action is one-shot: it affects only the next boot. `firmware` and `menu`
+need no privileges; `device` and `cancel` run `sudo efibootmgr` and are meant
+to be launched inside an Omarchy floating terminal.
+
+  BOOTPICK_MENU_TIMEOUT=<seconds>   bootloader-menu wait for `menu` (default 10)
+EOF
+}
+
+main() {
+  case "${1:-}" in
+    firmware|uefi|bios)   cmd_firmware ;;
+    menu|boot-menu)       cmd_menu ;;
+    device|drive)         cmd_device ;;
+    apply)                shift; cmd_apply "${1:-}" "${2:-}" ;;
+    cancel)               cmd_cancel ;;
+    pending)              have efibootmgr && efibootmgr 2>/dev/null | grep -q '^BootNext:' && exit 0; exit 1 ;;
+    list)                 cmd_list ;;
+    -h|--help|help|"")    usage ;;
+    *)                    die "unknown command '$1' (try: firmware | menu | device | cancel | list)" ;;
+  esac
+}
+
+[[ ${BASH_SOURCE[0]} == "${0}" ]] && main "$@"
+
