@@ -296,7 +296,7 @@ usage() {
 omarchy-bootpick — reboot into firmware setup, the bootloader menu, or a drive.
 
   omarchy-bootpick firmware    Reboot into the UEFI firmware setup screen.
-  omarchy-bootpick menu        Reboot into the bootloader (Limine) menu.
+  omarchy-bootpick menu [secs]  Reboot into the bootloader (Limine) menu.
   omarchy-bootpick device      Pick a boot target from a menu, then reboot.
   omarchy-bootpick cancel      Clear a pending one-shot boot override.
   omarchy-bootpick pending     Exit 0 if a boot override is currently armed.
@@ -306,14 +306,15 @@ Every action is one-shot: it affects only the next boot. `firmware` and `menu`
 need no privileges; `device` and `cancel` run `sudo efibootmgr` and are meant
 to be launched inside an Omarchy floating terminal.
 
-  BOOTPICK_MENU_TIMEOUT=<seconds>   bootloader-menu wait for `menu` (default 10)
+The bootloader-menu wait defaults to 10s. Override it with a positional
+argument (`omarchy-bootpick menu 30`) or `BOOTPICK_MENU_TIMEOUT=<seconds>`.
 EOF
 }
 
 main() {
   case "${1:-}" in
     firmware|uefi|bios)   cmd_firmware ;;
-    menu|boot-menu)       cmd_menu ;;
+    menu|boot-menu)       shift; [[ ${1:-} =~ ^[0-9]+$ ]] && export BOOTPICK_MENU_TIMEOUT="$1"; cmd_menu ;;
     device|drive)         cmd_device ;;
     apply)                shift; cmd_apply "${1:-}" "${2:-}" ;;
     cancel)               cmd_cancel ;;

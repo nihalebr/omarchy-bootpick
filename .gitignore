@@ -1,5 +1,7 @@
-# menu-file backups written by install.sh / uninstall.sh
-*.bak.*
+# Quickshell / QML tooling
+.qmlls.ini
+*.qmlc
+*.jsc
 
 # editor / OS noise
 *.swp

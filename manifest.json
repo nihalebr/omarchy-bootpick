@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "id": "nihalebr.bootpick",
+  "name": "Reboot Into",
+  "version": "1.0.0",
+  "author": "nihalebr",
+  "license": "MIT",
+  "description": "A bar button that reboots straight into the UEFI firmware setup, the bootloader menu, or a drive you pick from a list. Every action is one-shot — it only changes the next boot. Firmware setup and the bootloader menu go through logind and need no password; picking a device runs efibootmgr in a floating terminal.",
+  "kinds": ["bar-widget"],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Reboot Into",
+    "description": "Reboot into the UEFI setup, the bootloader menu, or a picked drive",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "bootMenuTimeout": 10
+    },
+    "schema": [
+      {
+        "key": "bootMenuTimeout",
+        "type": "integer",
+        "label": "Bootloader-menu timeout (seconds)",
+        "min": 0,
+        "max": 120,
+        "step": 1,
+        "defaultValue": 10,
+        "description": "How long the bootloader menu waits before it boots the default entry. 0 asks some bootloaders to wait for a keypress; others read 0 as \"no menu\", which is why the default is 10."
+      }
+    ]
+  }
+}
