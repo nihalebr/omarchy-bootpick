@@ -7,6 +7,13 @@
 
 set -uo pipefail
 
+# Absolute path to this script, for re-invoking it inside a floating terminal.
+# A plain `omarchy plugin add` install never puts the plugin dir on PATH, so the
+# bare name would not resolve there. Kept as-given (not realpath'd) so it stays
+# the plugin-dir path rather than resolving through the install symlink.
+SELF=${BASH_SOURCE[0]}
+[[ $SELF == /* ]] || SELF=$PWD/$SELF
+
 ESP_GUID="c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
 LOGIND=(busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager)
 
@@ -201,7 +208,7 @@ cmd_device() {
   fi
 
   if have omarchy-launch-floating-terminal-with-presentation; then
-    exec omarchy-launch-floating-terminal-with-presentation "omarchy-bootpick apply $kind $id"
+    exec omarchy-launch-floating-terminal-with-presentation "bash '$SELF' apply $kind $id"
   fi
   cmd_apply "$kind" "$id"
 }
@@ -255,11 +262,21 @@ cmd_apply() {
   if gum confirm "Restart now?"; then
     graceful_reboot
   else
-    echo "OK — restart when you're ready.  Undo any time with:  omarchy-bootpick cancel"
+    echo "OK — restart when you're ready.  Undo it any time with \"Cancel Override\" in the widget."
   fi
 }
 
 cmd_cancel() {
+  # Front door for the widget and the CLI. The real work needs a tty for the
+  # gum confirm and the sudo prompt, so bounce into a floating terminal the
+  # same way cmd_device does for `apply`.
+  if have omarchy-launch-floating-terminal-with-presentation; then
+    exec omarchy-launch-floating-terminal-with-presentation "bash '$SELF' apply-cancel"
+  fi
+  cmd_apply_cancel
+}
+
+cmd_apply_cancel() {
   need_efi
   local nxt
   nxt=$(efibootmgr 2>/dev/null | sed -nE 's/^BootNext: *([0-9A-Fa-f]+).*/\1/p')
@@ -317,6 +334,7 @@ main() {
     menu|boot-menu)       shift; [[ ${1:-} =~ ^[0-9]+$ ]] && export BOOTPICK_MENU_TIMEOUT="$1"; cmd_menu ;;
     device|drive)         cmd_device ;;
     apply)                shift; cmd_apply "${1:-}" "${2:-}" ;;
+    apply-cancel)         cmd_apply_cancel ;;
     cancel)               cmd_cancel ;;
     pending)              have efibootmgr && efibootmgr 2>/dev/null | grep -q '^BootNext:' && exit 0; exit 1 ;;
     list)                 cmd_list ;;
